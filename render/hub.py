@@ -5,8 +5,9 @@ Každý feed je původní realtime/server.py ze svého repozitáře (Flask aplik
 při importu spustí své vlákno se stahováním dat). Hub je načte pod vlastními jmény
 a připojí pod cestu /<feed>/…:
 
-  /zadar/trip_updates.pb, /zadar/vehicle_positions.pb, /zadar/status, …
-  /prishtina/trip_updates.pb, /prishtina/vehicle_positions.pb, /prishtina/status, …
+  /zadar/trip_updates.pb, /zadar/status, /zadar/trip_updates.json
+  /prishtina/trip_updates.pb, /prishtina/status, /prishtina/trip_updates.json
+  (vehicle positions jen s TU_ONLY=0)
   /            přehled feedů
   /healthz     proces běží
 
@@ -18,6 +19,7 @@ Proměnné prostředí:
   FEEDS                které feedy spustit, např. "zadar,prishtina" (výchozí všechny)
   BUILD_INTERVAL       Priština: s mezi stavbou feedů (výchozí zde 20)
   POLL_INTERVAL        Zadar: s mezi dotazy na SIRI (výchozí 30)
+  TU_ONLY              1 = jen trip_updates (výchozí zde 1), 0 = i vehicle positions
 """
 
 import gzip
@@ -39,6 +41,7 @@ FEEDS = {
 }
 
 os.environ.setdefault("BUILD_INTERVAL", "20")
+os.environ.setdefault("TU_ONLY", "1")            # jen trip_updates; TU_ONLY=0 zapne i vehicle positions
 PORT = int(os.environ.get("PORT", "8080"))
 GZIP_TYPES = ("application/x-protobuf", "application/json", "text/html")
 GZIP_MIN_BYTES = 512
@@ -97,7 +100,8 @@ def root(environ, start_response):
         items = "".join(
             f"<li><b>{FEEDS[n][0]}</b>: "
             + (" · ".join(f'<a href="/{n}/{p}">{p}</a>' for p in
-                          ("trip_updates.pb", "vehicle_positions.pb", "trip_updates.json", "status"))
+                          (("trip_updates.pb", "trip_updates.json", "status") if os.environ["TU_ONLY"] == "1"
+                           else ("trip_updates.pb", "vehicle_positions.pb", "trip_updates.json", "status")))
                if f"/{n}" in mounted else f"nenačten – {failed.get(n)}")
             + "</li>" for n in wanted)
         resp = Response(f"""<!doctype html><html lang="cs"><meta charset="utf-8"><title>GTFS-RT</title>

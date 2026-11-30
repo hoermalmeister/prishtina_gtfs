@@ -18,6 +18,7 @@ Proměnné prostředí (vše volitelné):
   STATIC_REFRESH_HOURS  jak často ho obnovit (12)
   BUILD_INTERVAL        s mezi stavbou feedů (10)
   INCLUDE_INACTIVE      1 = brát i vozidla s is_active=false (výchozí 0)
+  TU_ONLY               1 = servírovat jen trip_updates (vehicle positions vypnuty)
 """
 
 import os
@@ -35,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prishtina_rt as rt  # noqa: E402
 
 PORT = int(os.environ.get("PORT", "8080"))
+TU_ONLY = os.environ.get("TU_ONLY", "0") == "1"   # jen trip_updates (šetří CPU)
 STATIC_GTFS_URL = os.environ.get(
     "STATIC_GTFS_URL", "https://github.com/hoermalmeister/prishtina_gtfs/raw/main/prishtina_gtfs.zip")
 STATIC_REFRESH_HOURS = float(os.environ.get("STATIC_REFRESH_HOURS", "12"))
@@ -50,7 +52,7 @@ _state = {
     "vehicles": [], "vehicles_at": 0.0, "socket_connected": False,
     "vp_pb": rt.new_feed(time.time()).SerializeToString(),
     "tu_pb": rt.new_feed(time.time()).SerializeToString(),
-    "vp_dict": {}, "tu_dict": {}, "built_at": 0.0, "stats": {}, "error": None,
+    "built_at": 0.0, "stats": {}, "error": None,
 }
 _previous = {}
 
@@ -113,8 +115,7 @@ def build_once():
         raise RuntimeError(f"poslední bus_update je {int(time.time() - received)} s starý")
     vp, tu, stats = rt.build_feeds(vehicles, _state["static"], received, INCLUDE_INACTIVE, _previous)
     with _lock:
-        _state.update(vp_pb=vp.SerializeToString(), tu_pb=tu.SerializeToString(),
-                      vp_dict=MessageToDict(vp), tu_dict=MessageToDict(tu),
+        _state.update(vp_pb=b"" if TU_ONLY else vp.SerializeToString(), tu_pb=tu.SerializeToString(),
                       built_at=time.time(), stats=stats, error=None)
     print(f"[{datetime.now(timezone.utc):%H:%M:%S}] {stats} | VP={len(vp.entity)} TU={len(tu.entity)}")
 
@@ -132,8 +133,21 @@ def build_loop():
 
 # --- HTTP ----------------------------------------------------------------------------
 def _pb(key):
+    if TU_ONLY and key == "vp_pb":
+        return Response("vehicle positions vypnuty (TU_ONLY=1)", status=404)
     with _lock:
         return Response(_state[key], mimetype="application/x-protobuf")
+
+
+def _json(key):
+    """JSON na ladění – převádí se až na dotaz, ne v každém cyklu."""
+    if TU_ONLY and key == "vp_pb":
+        return Response("vehicle positions vypnuty (TU_ONLY=1)", status=404)
+    with _lock:
+        data = _state[key]
+    msg = rt.new_feed(time.time())
+    msg.ParseFromString(data)
+    return jsonify(MessageToDict(msg))
 
 
 @app.route("/vehicle_positions.pb")
@@ -148,14 +162,12 @@ def tu_pb():
 
 @app.route("/vehicle_positions.json")
 def vp_json():
-    with _lock:
-        return jsonify(_state["vp_dict"])
+    return _json("vp_pb")
 
 
 @app.route("/trip_updates.json")
 def tu_json():
-    with _lock:
-        return jsonify(_state["tu_dict"])
+    return _json("tu_pb")
 
 
 @app.route("/debug/vehicles.json")
