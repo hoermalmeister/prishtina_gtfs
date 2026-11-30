@@ -41,6 +41,30 @@ Optional variables: `BUILD_INTERVAL` (10 s), `STATIC_REFRESH_HOURS` (12), `INCLU
 
 Endpoints: `/vehicle_positions.pb`, `/trip_updates.pb`, `.json` variants, `/status`, `/debug/vehicles.json` (last raw `bus_update`), `/healthz`.
 
+### Render (Zadar + Prishtina in one service)
+
+`render/hub.py` runs several realtime servers in one web process, so they fit the Render free tier (750 instance hours per workspace and month = one always-on service). Each feed is the unchanged `realtime/server.py` of its repository, mounted under its own path:
+
+- `/prishtina/trip_updates.pb`, `/prishtina/vehicle_positions.pb`, `/prishtina/status`, …
+- `/zadar/trip_updates.pb`, `/zadar/vehicle_positions.pb`, `/zadar/status`, …
+- `/` overview, `/healthz` liveness
+
+Responses are gzip-compressed when the client sends `Accept-Encoding: gzip` (MOTIS/Transitous does); Trip Updates shrink about 5×. `render/build.sh` installs the dependencies and clones the code of the other feeds (currently zadar_gtfs).
+
+Render setup (**New → Web Service**, this repository):
+
+| Setting | Value |
+|---|---|
+| Runtime | Python 3 |
+| Build Command | `bash render/build.sh` |
+| Start Command | `python render/hub.py` |
+| Instance Type | Free |
+| Health Check Path | `/healthz` |
+| Environment | `ZADAR_API_KEY` (required for Zadar); optional `FEEDS`, `BUILD_INTERVAL` (20), `POLL_INTERVAL` (30) |
+| Build Filters → Included Paths | `realtime/**`, `render/**` (daily data commits then do not restart the service) |
+
+A change to the Zadar realtime code needs **Manual Deploy → Deploy latest commit**, because it lives in another repository. Free services sleep after 15 minutes without requests; once Transitous polls the feeds every minute this does not happen.
+
 ## License
 
 This data is provided under the **CC BY-NC-ND 4.0** license.
