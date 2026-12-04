@@ -37,6 +37,9 @@ from zoneinfo import ZoneInfo
 
 RAW = sys.argv[1] if len(sys.argv) > 1 else "data/raw.json.gz"
 TRAVEL_TIMES = "data/travel_times.json"
+# Chyby zdroje: časy uvedené u poslední zastávky směru jsou ve skutečnosti odjezdy
+# z této zastávky v opačném směru. (linka, směr se špatnými časy)
+LAST_STOP_IS_OPPOSITE_DEPARTURE = [("20", "on_line_going")]
 GEOMETRY = "data/line_geometry.json"
 ESTIMATE_BELOW = 0.5              # směr s jízdním řádem na < 50 % zastávek se dopočítá
 ETA_FACTOR = 0.95                 # skutečná doba / odhad navigace (naměřeno na 245 úsecích)
@@ -320,6 +323,20 @@ def main():
             stops = [s["_id"] for s in d["ordered_stations"] if s["_id"] in stations]
             dirs.append((line, d, dir_id, stops))
 
+    for sign, key in LAST_STOP_IS_OPPOSITE_DEPARTURE:
+        other_key = "on_line_return" if key == "on_line_going" else "on_line_going"
+        for line in lines:
+            if str(line.get("bus_sign")) != sign or not line.get(key) or not line.get(other_key):
+                continue
+            src = f"{line[key]['_id']}/{line[key]['ordered_stations'][-1]['_id']}"
+            dst = f"{line[other_key]['_id']}/{line[other_key]['ordered_stations'][0]['_id']}"
+            if src in sched:
+                if dst in sched and any(sched[dst].get(k) for k in SERVICES):
+                    print(f"Oprava linky {sign}: {dst} už časy má – nepřepisuji")
+                    continue
+                sched[dst] = sched.pop(src)
+                print(f"Oprava linky {sign}: časy poslední zastávky ({key}) použity jako odjezdy "
+                      f"z první zastávky opačného směru")
     travel = load_optional_json(TRAVEL_TIMES)
     geometry = load_optional_json(GEOMETRY)
     meas = [v for t in travel.values() for v in t.values() if v.get("n", 0) >= 2 and v.get("km", 0) > 0.05]

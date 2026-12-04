@@ -26,6 +26,8 @@ TZ = ZoneInfo("Europe/Belgrade")
 MIN_DELAY_MIN = -10         # nejvíc o kolik minut smí vozidlo jet napřed
 MAX_DELAY_MIN = 40          # nejvíc o kolik minut smí být zpožděné
 MAX_OFF_ROUTE_M = 400       # max. vzdálenost od trasy spoje
+OTHER_LINE_MAX_OFF_M = 150   # vozidlo mimo svou linku: na cizí trase musí být do tolika m
+OTHER_LINE_PENALTY_MIN = 4    # a takové párování má nižší prioritu než vlastní linka
 AT_STOP_M = 40              # blíž než tohle = stojí na zastávce
 STICKY_BONUS_MIN = 6        # zvýhodnění spoje, ke kterému bylo vozidlo přiřazeno minule
 VP = gtfs_realtime_pb2.VehiclePosition
@@ -56,7 +58,14 @@ def load_static(zip_bytes_or_path):
         pts = [stops[s] for _q, s, _t in seq]
         by_dir[direction].append({"trip_id": tid, "route_id": t["route_id"], "service_id": t["service_id"],
                                   "stops": seq, "pts": pts})
-    return {"by_dir": by_dir, "calendar": calendar, "stops": stops}
+    route_dirs = defaultdict(set)
+    for direction, lst in by_dir.items():
+        for t in lst:
+            route_dirs[t["route_id"]].add(direction)
+    # nejdelší spoj směru jako tvar celé linky (kvůli kontrole „jede vůbec po své lince?“)
+    shape_of = {d: max(lst, key=lambda t: len(t["pts"]))["pts"] for d, lst in by_dir.items()}
+    return {"by_dir": by_dir, "calendar": calendar, "stops": stops,
+            "route_dirs": route_dirs, "shape_of": shape_of}
 
 
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -114,12 +123,33 @@ def in_service(v, include_inactive=False):
     return include_inactive or bool(v.get("is_active"))
 
 
-def candidates(v, static, now):
-    """Všechny přípustné (spoj, zpoždění_min, úsek, podíl, service_date) pro vozidlo."""
+def own_directions(static, direction):
+    """Oba směry linky, kterou vozidlo hlásí."""
+    trips = static["by_dir"].get(direction)
+    if not trips:
+        return {direction}
+    return static["route_dirs"].get(trips[0]["route_id"], {direction}) | {direction}
+
+
+def off_own_line(v, static):
+    """True, pokud vozidlo není poblíž žádného směru linky, kterou hlásí."""
     direction = (v.get("line") or {}).get("_id")
     point = vehicle_point(v)
     if not direction or point is None:
+        return False
+    shapes = [static["shape_of"][d] for d in own_directions(static, direction) if d in static["shape_of"]]
+    return bool(shapes) and all(project(point, pts)[2] > MAX_OFF_ROUTE_M for pts in shapes)
+
+
+def candidates(v, static, now, directions=None, max_off_m=None):
+    """Všechny přípustné (spoj, zpoždění_min, úsek, podíl, service_date) pro vozidlo.
+
+    directions: směry, ve kterých hledat (výchozí = směr, který vozidlo hlásí)."""
+    direction = (v.get("line") or {}).get("_id")
+    point = vehicle_point(v)
+    if point is None or (directions is None and not direction):
         return []
+    max_off_m = MAX_OFF_ROUTE_M if max_off_m is None else max_off_m
     today = now.date()
     now_min = now.hour * 60 + now.minute + now.second / 60
     out = []
@@ -127,9 +157,11 @@ def candidates(v, static, now):
     days = [(today, now_min)]
     if now_min < 240:
         days.append((today - timedelta(days=1), now_min + 1440))
-    for trip in static["by_dir"].get(direction, []):
+    trips = ([t for dd in directions for t in static["by_dir"].get(dd, [])] if directions is not None
+             else static["by_dir"].get(direction, []))
+    for trip in trips:
         k, f, d = project(point, trip["pts"])
-        if d > MAX_OFF_ROUTE_M:
+        if d > max_off_m:
             continue
         t0, t1 = trip["stops"][k][2], trip["stops"][k + 1][2]
         sched = t0 + f * (t1 - t0)
@@ -154,9 +186,20 @@ def match_all(vehicles, static, now, include_inactive=False, previous=None):
         if not in_service(v, include_inactive):
             continue
         prev = previous.get(v["_id"])
-        for trip, delay, k, f, day in candidates(v, static, now):
+        own = own_directions(static, (v.get("line") or {}).get("_id"))
+        prev_other = bool(prev) and prev[0].rsplit("_", 2)[0] not in own
+        cands = [(c, 0.0) for c in candidates(v, static, now)]
+        if prev_other or (not cands and off_own_line(v, static)):
+            # vozidlo hlásí jinou linku, než po jaké jede (např. „10“ na trase linky 20):
+            # zkus spoje ostatních linek – jen těsně na trase a s nižší prioritou. Jakmile se
+            # takové vozidlo jednou napáruje, drží ho STICKY_BONUS i v úsecích, kde se trasy
+            # obou linek překrývají.
+            others = [d for d in static["by_dir"] if d not in own]
+            cands += [(c, OTHER_LINE_PENALTY_MIN)
+                      for c in candidates(v, static, now, others, OTHER_LINE_MAX_OFF_M)]
+        for (trip, delay, k, f, day), penalty in cands:
             # menší odchylka má přednost; mírně zvýhodni zpoždění před předjetím
-            score = abs(delay) if delay >= 0 else abs(delay) * 1.5
+            score = (abs(delay) if delay >= 0 else abs(delay) * 1.5) + penalty
             if prev == (trip["trip_id"], day):
                 score -= STICKY_BONUS_MIN
             pairs.append((score, v["_id"], trip, delay, k, f, day))

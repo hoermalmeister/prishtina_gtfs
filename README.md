@@ -22,9 +22,12 @@ The source API (`https://tu.appbites.dev/api/public`) provides lines with direct
 - Service: `week` = Monday–Friday, `weekend` = Saturday–Sunday (public holidays are not available in the source data).
 - Shapes: the collector stores each route line under the line the vehicle reports at that moment, which is often still the previous direction at a terminus. The build therefore picks, for every direction, the best-fitting line from all collected lines in both orientations. A line is used only if its stops are on average within 150 m of it; otherwise the direction has no shape (listed in the build log).
 - Stop order: where the API stop order disagrees with the chosen line only by local swaps (at most 15 % of stops, each moved by at most 4 positions), stops are reordered by their position on the line and each trip's times are assigned in ascending order. Larger disagreements keep the API order and drop the shape.
+- Line 20: the times listed at the last stop of the direction to Agim Ramadani are really the departures from that stop in the opposite direction; they are moved there (`LAST_STOP_IS_OPPOSITE_DEPARTURE` in `build_gtfs.py`).
 - Source data fixes: stops with obviously wrong coordinates are moved to the midpoint of their neighbours on the route; a direction listed twice for the same line (7C) is used once. Both are reported in the build log.
 
 ## Realtime
+
+Vehicles sometimes report a different line than they drive (e.g. a bus reporting line 10 runs line 20). When a vehicle is more than 400 m from every direction of its reported line, trips of other lines within 150 m are considered (with lower priority); once matched, the vehicle stays on that trip also where both routes share streets.
 
 `realtime/` is a GTFS-RT server for Railway. It keeps a socket.io connection to `wss://tu.appbites.dev` (path `/ws/socket.io`, event `bus_update`, the full vehicle list about every 3 seconds). The messages contain position, heading, line and direction, but no trip, so the trip is determined from the position: the vehicle is projected onto the route of each trip of its direction running today, the scheduled time at that point is interpolated from the timetable, and the trip with the smallest deviation (−10 to +40 minutes) is chosen. Each trip gets at most one vehicle, and a vehicle keeps its previous trip while it remains plausible. Only vehicles with `is_active` and without "NO RECENT DATA" are used.
 
