@@ -5,12 +5,18 @@ na výchozí zastávce. Z nich se pak spočítají jízdní doby mezi zastávkam
 
 Spuštění (Windows):
   pip install requests "python-socketio[client]"
-  python prishtina_collect_upcoming.py              # 90 minut, linky bez časů po trase
-  python prishtina_collect_upcoming.py 60 all       # 60 minut, všechny linky (kalibrace)
+  python collect_upcoming.py              # 90 minut, linky bez časů po trase
+  python collect_upcoming.py 60 all       # 60 minut, všechny linky (kalibrace)
+  python collect_upcoming.py 480 pos      # 8 hodin jen polohy (žádné dotazy na API)
 
-Ukládá průběžně do upcoming_samples.jsonl (každý řádek = jedna odpověď), takže
-je použitelný i při předčasném ukončení (Ctrl+C). Ideálně pusť přes den,
-kdy jezdí hodně spojů, klidně 1–2 hodiny.
+Ukládá průběžně (použitelné i po Ctrl+C):
+  upcoming_samples.jsonl  odpovědi upcomingStations (každý řádek = jedna odpověď)
+  positions.jsonl         polohy všech aktivních vozidel ze socketu každých POS_INTERVAL_S s
+  line_geometry.json      čáry tras
+
+Polohy se vyhodnocují nezávisle na lince, kterou vozidlo hlásí – tak se změří i spoje,
+kde vozidlo hlásí jinou linku, než jede (např. „10“ na trase linky 20). Režim „pos“
+nezatěžuje API, takže se dá nechat běžet celý den (linka 20 jezdí jen 5× denně).
 """
 
 import json
@@ -29,9 +35,13 @@ INTERVAL_S = 60            # jak často se ptát na každé vozidlo
 DELAY_BETWEEN_S = 0.3      # pauza mezi dotazy
 OUT = "upcoming_samples.jsonl"
 GEOM_OUT = "line_geometry.json"
+POS_OUT = "positions.jsonl"
+POS_INTERVAL_S = 10        # jak často uložit polohy všech vozidel
 
 minutes = float(sys.argv[1]) if len(sys.argv) > 1 else 90
-ALL_LINES = len(sys.argv) > 2 and sys.argv[2].lower() == "all"
+MODE = sys.argv[2].lower() if len(sys.argv) > 2 else ""
+ALL_LINES = MODE == "all"
+POSITIONS_ONLY = MODE == "pos"
 geometries = {}
 latest = {"vehicles": [], "t": 0}
 lock = threading.Lock()
@@ -46,12 +56,41 @@ def on_update(data):
             latest["vehicles"], latest["t"] = data, time.time()
 
 
+def positions_loop(stop_at):
+    """Každých POS_INTERVAL_S s uloží polohy aktivních vozidel (kompaktně, jeden řádek)."""
+    last = 0
+    with open(POS_OUT, "a", encoding="utf-8") as fh:
+        while time.time() < stop_at:
+            with lock:
+                vehicles, t = list(latest["vehicles"]), latest["t"]
+            if t and t != last:
+                rows = []
+                for v in vehicles:
+                    c = (v.get("geometry") or {}).get("coordinates")
+                    if not c or not v.get("is_active") or "NO RECENT DATA" in (v.get("name") or "").upper():
+                        continue
+                    rows.append([v["_id"], str(v.get("number", "")).strip(), (v.get("line") or {}).get("_id"),
+                                 round(c[0], 6), round(c[1], 6)])
+                fh.write(json.dumps({"t": round(t, 1), "v": rows}, ensure_ascii=False) + "\n")
+                fh.flush()
+                last = t
+            time.sleep(POS_INTERVAL_S)
+
+
 def main():
     sio.connect("https://tu.appbites.dev", socketio_path="/ws/socket.io", transports=["websocket"])
     print("Čekám na první polohy...")
     while not latest["vehicles"]:
         time.sleep(1)
     end = time.time() + minutes * 60
+    threading.Thread(target=positions_loop, args=(end,), daemon=True).start()
+    if POSITIONS_ONLY:
+        while time.time() < end:
+            print(f"{time.strftime('%H:%M:%S')}  ukládám polohy do {POS_OUT}, zbývá ~{int((end - time.time()) / 60)} min")
+            time.sleep(300)
+        sio.disconnect()
+        print(f"Hotovo, polohy v {POS_OUT}")
+        return
     n = 0
     with open(OUT, "a", encoding="utf-8") as fh:
         while time.time() < end:

@@ -2,7 +2,14 @@
 Změří skutečné jízdní doby úseků z opakovaných odpovědí /buses/{id}/upcomingStations.
 Průjezd zastávkou = okamžik, kdy se objeví v passed_stations (střed mezi dvěma vzorky).
 Doba mezi dvěma průjezdy se rozdělí na úseky poměrem podle odhadu navigace (ETA),
-případně podle vzdálenosti. Výstup: travel_times.json
+případně podle vzdálenosti.
+
+Navíc z poloh (positions.jsonl ze sběrače): průjezd zastávkou = okamžik, kdy trajektorie
+vozidla projede do POS_RADIUS_M od zastávky. Počítá se pro všechny směry nezávisle na
+lince, kterou vozidlo hlásí – stačí, aby projelo zastávky směru ve správném pořadí.
+
+Použití: python measure_runtimes.py upcoming_samples.jsonl [positions.jsonl …] raw.json.gz travel_times.json
+Výstup: travel_times.json
   {směr: {"a>b": {"obs_min": průměr, "n": počet, "eta_min": průměr ETA, "km": vzdálenost}}}
 """
 import gzip, json, math, statistics, sys
@@ -23,17 +30,24 @@ def km(a, b):
     return 6371 * math.hypot(math.radians(lo2 - lo1) * math.cos(math.radians(la1)), math.radians(la2 - la1))
 
 rows = []
+positions = []          # (t, [[id, číslo, směr, lon, lat], …])
 seen = set()
 for f in samples_files:
     for line in open(f, encoding="utf-8"):
         if not line.strip():
             continue
         r = json.loads(line)
+        if "v" in r and "response" not in r:
+            positions.append((r["t"], r["v"]))
+            continue
         key = (round(r["t"], 3), r["vehicle"]["_id"])
         if key in seen or not isinstance(r.get("response"), dict) or not r["response"].get("success"):
             continue
         seen.add(key)
         rows.append(r)
+        c = r["vehicle"].get("coordinates")
+        if c:   # i polohy ze vzorků upcomingStations (asi 1× za minutu) se vyhodnotí jako trajektorie
+            positions.append((r["t"], [[r["vehicle"]["_id"], r["vehicle"].get("number"), r["vehicle"].get("line_id"), c[0], c[1]]]))
 
 # ETA přírůstky po úsecích
 eta = defaultdict(list)
@@ -95,6 +109,100 @@ for vid, vs in byv.items():
                         events.append(((pt + r["t"]) / 2, idx, d))
         prev = (d, passed, r["t"])
     flush()
+
+# --- průjezdy z poloh ---------------------------------------------------------------------
+POS_RADIUS_M = 60        # trajektorie musí projet tak blízko zastávky
+POS_MAX_GAP_S = 120      # delší výpadek poloh = nová trajektorie
+POS_MAX_SKIP = 3         # průjezd smí vynechat nejvýš tolik zastávek směru (rozdělí se poměrem)
+GRID = 0.002             # buňka mřížky (~170 × 220 m)
+
+
+def xy(lon, lat):
+    return lon * 111320 * math.cos(math.radians(42.66)), lat * 110574
+
+
+def visits_of(traj, grid):
+    """Návštěvy zastávek na trajektorii: {stop: [(t_vjezd, t_výjezd), …]}."""
+    hits = defaultdict(list)                       # stop -> [(index úseku, t)]
+    for i, ((t1, lo1, la1), (t2, lo2, la2)) in enumerate(zip(traj, traj[1:])):
+        A, B = xy(lo1, la1), xy(lo2, la2)
+        dx, dy = B[0] - A[0], B[1] - A[1]
+        L2 = dx * dx + dy * dy
+        cells = {(int(lo // GRID) + a, int(la // GRID) + b) for lo, la in ((lo1, la1), (lo2, la2))
+                 for a in (-1, 0, 1) for b in (-1, 0, 1)}
+        for c in cells:
+            for sid in grid.get(c, ()):
+                P = xy(*stations[sid])
+                f = 0.0 if L2 == 0 else max(0.0, min(1.0, ((P[0] - A[0]) * dx + (P[1] - A[1]) * dy) / L2))
+                if math.hypot(P[0] - A[0] - f * dx, P[1] - A[1] - f * dy) <= POS_RADIUS_M:
+                    hits[sid].append((i, t1 + f * (t2 - t1)))
+    out = {}
+    for sid, h in hits.items():
+        h.sort()
+        vis, cur = [], [h[0]]
+        for a, b in zip(h, h[1:]):
+            if b[0] - a[0] <= 1:
+                cur.append(b)
+            else:
+                vis.append(cur); cur = [b]
+        vis.append(cur)
+        out[sid] = [(v[0][1], v[-1][1]) for v in vis]
+    return out
+
+
+pos_used = pos_dropped = 0
+if positions:
+    positions.sort(key=lambda x: x[0])
+    trajs = defaultdict(list)
+    for t, vs in positions:
+        for vid, _num, _d, lon, lat in vs:
+            trajs[vid].append((t, lon, lat))
+    stop_dirs = defaultdict(list)                   # stop -> [(směr, index)]
+    for d, ids in order.items():
+        for i, sid in enumerate(ids):
+            if sid in stations:
+                stop_dirs[sid].append((d, i))
+    grid = defaultdict(list)
+    for sid in stop_dirs:
+        lo, la = stations[sid]
+        grid[(int(lo // GRID), int(la // GRID))].append(sid)
+    for vid, pts in trajs.items():
+        # rozdělit na souvislé úseky
+        parts, cur = [], [pts[0]]
+        for a, b in zip(pts, pts[1:]):
+            if b[0] - a[0] > POS_MAX_GAP_S:
+                parts.append(cur); cur = []
+            cur.append(b)
+        parts.append(cur)
+        for traj in parts:
+            if len(traj) < 3:
+                continue
+            vis = visits_of(traj, grid)
+            per_dir = defaultdict(list)             # směr -> [(t_vjezd, t_výjezd, index)]
+            for sid, vv in vis.items():
+                for d, i in stop_dirs[sid]:
+                    for te, tl in vv:
+                        per_dir[d].append((te, tl, i))
+            for d, ev in per_dir.items():
+                ev.sort()
+                ids = order[d]
+                for (te1, tl1, i1), (te2, tl2, i2) in zip(ev, ev[1:]):
+                    if not (0 < i2 - i1 <= POS_MAX_SKIP + 1):
+                        continue
+                    # z výchozí zastávky se počítá od odjezdu, jinak průjezd = vjezd do okolí zastávky
+                    t1 = tl1 if i1 == 0 else te1
+                    segs = list(zip(ids[i1:i2], ids[i1 + 1:i2 + 1]))
+                    dur = (te2 - t1) / 60
+                    dist = sum(km(a, b) for a, b in segs)
+                    if dur <= 0 or dist / (dur / 60) < 3 or dist / (dur / 60) > 70 or dur > 45:
+                        pos_dropped += 1
+                        continue
+                    pos_used += 1
+                    w = [weight(d, a, b) for a, b in segs]
+                    tot = sum(w)
+                    for (a, b), wi in zip(segs, w):
+                        obs[(d, a, b)].append(dur * wi / tot)
+    print(f"polohy: {len(positions)} snímků, {len(trajs)} vozidel, úseků z poloh {pos_used}, vyřazených {pos_dropped}")
 
 out = defaultdict(dict)
 for d, ids in order.items():
