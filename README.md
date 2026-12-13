@@ -74,10 +74,6 @@ A change to the Zadar realtime code needs **Manual Deploy → Deploy latest comm
 
 ## License
 
-This data is provided under the **CC BY-NC-ND 4.0** license.
+This data is provided under the **CC BY-NC-SA 4.0** license.
 
-[![CC BY-NC-ND 4.0](https://i.creativecommons.org/l/by-nc-nd/4.0/88x31.png)](http://creativecommons.org/licenses/by-nc-nd/4.0/)
-
-* **BY (Attribution):** You must give appropriate credit to the author.
-* **NC (NonCommercial):** You may not use the material for commercial purposes.
-* **ND (NoDerivatives):** If you remix, transform, or build upon the material, you may not distribute the modified material.
+[![CC BY-NC-SA 4.0](https://i.creativecommons.org/l/by-nc-sa/4.0/88x31.png)](https://creativecommons.org/licenses/by-nc-sa/4.0/)
